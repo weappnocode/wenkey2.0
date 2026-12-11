@@ -278,8 +278,15 @@ Deno.serve(async (req: Request) => {
             supabase,
             quarter.id,
             userId,
-            userObjectives
+            userObjectives,
+            quarter.end_date < today
           );
+
+          // Sem dado para pontuar: NAO sobrescreve o que ja esta gravado.
+          if (resultPercent === null) {
+            console.log(`User ${userId}: sem dados no check-in de referencia, mantendo valor gravado`);
+            continue;
+          }
 
           console.log(`User ${userId} result: ${resultPercent}%`);
 
@@ -336,8 +343,9 @@ async function calculateUserQuarterResult(
   supabase: SupabaseClient,
   quarterId: string,
   userId: string,
-  objectives: Objective[]
-): Promise<number> {
+  objectives: Objective[],
+  quarterEnded = false
+): Promise<number | null> {
   // Todos os check-ins agendados do quarter, com data.
   const { data: checkins, error: checkinsError } = await supabase
     .from('checkins')
@@ -346,7 +354,7 @@ async function calculateUserQuarterResult(
 
   if (checkinsError || !checkins || checkins.length === 0) {
     console.log(`No check-ins found for quarter ${quarterId}`);
-    return 0;
+    return null;
   }
 
   // Get all KRs for user's objectives
@@ -358,46 +366,65 @@ async function calculateUserQuarterResult(
 
   if (krsError || !keyResults || keyResults.length === 0) {
     console.log(`No KRs found for user ${userId}`);
-    return 0;
+    return null;
   }
 
   const krIds = keyResults.map((kr: KeyResult) => kr.id);
 
-  // UM check-in de referencia -- o ativo, mesma regra do Dashboard.
-  // Antes isto percorria os check-ins do mais novo para o mais antigo ate achar
-  // um com resultados, o que podia pontuar por um check-in antigo depois que um
-  // novo ja tinha comecado.
-  const activeCheckinDate = pickActiveCheckinDate(
-    checkins.map((c: { checkin_date: string }) => c.checkin_date),
-    Date.now(),
-  );
+  // Check-in de referencia:
+  //  - quarter em andamento: o ativo (mesma regra do Dashboard);
+  //  - quarter ENCERRADO: o ultimo check-in que tenha resultado do usuario.
+  //    Antes usava sempre o "ativo" (= o ultimo agendado); se ele estivesse
+  //    vazio, gravava 0% por cima do resultado real do quarter.
+  const sortedDates = Array.from(new Set(
+    checkins.map((c: { checkin_date: string }) => c.checkin_date).filter(Boolean)
+  )).sort();
 
-  if (!activeCheckinDate) {
-    console.log(`No active check-in for quarter ${quarterId}`);
-    return 0;
-  }
-
-  const activeCheckinIds = checkins
-    .filter((c: { checkin_date: string }) => c.checkin_date === activeCheckinDate)
-    .map((c: { id: string }) => c.id);
-
-  {
-    const { data: krResults, error: krResultsError } = await supabase
+  const fetchResults = async (date: string) => {
+    const ids = checkins
+      .filter((c: { checkin_date: string }) => c.checkin_date === date)
+      .map((c: { id: string }) => c.id);
+    return await supabase
       .from('checkin_results')
       .select('id, key_result_id, valor_realizado, meta_checkin, minimo_orcamento')
-      .in('checkin_id', activeCheckinIds)
+      .in('checkin_id', ids)
       .in('key_result_id', krIds);
+  };
 
-    if (krResultsError) {
-      console.error(`Error fetching check-in results for ${activeCheckinDate}:`, krResultsError);
-      return 0;
+  let krResults: CheckinResult[] | null = null;
+  let activeCheckinDate: string | null = null;
+
+  if (quarterEnded) {
+    for (let i = sortedDates.length - 1; i >= 0; i--) {
+      const { data, error } = await fetchResults(sortedDates[i]);
+      if (error) {
+        console.error(`Error fetching check-in results for ${sortedDates[i]}:`, error);
+        return null;
+      }
+      if (data && data.length > 0) {
+        krResults = data as CheckinResult[];
+        activeCheckinDate = sortedDates[i];
+        break;
+      }
     }
-
-    if (!krResults || krResults.length === 0) {
-      console.log(`No KR results in active check-in ${activeCheckinDate} for user ${userId}`);
-      return 0;
+  } else {
+    activeCheckinDate = pickActiveCheckinDate(sortedDates, Date.now());
+    if (activeCheckinDate) {
+      const { data, error } = await fetchResults(activeCheckinDate);
+      if (error) {
+        console.error(`Error fetching check-in results for ${activeCheckinDate}:`, error);
+        return null;
+      }
+      krResults = (data as CheckinResult[]) || null;
     }
+  }
 
+  if (!activeCheckinDate || !krResults || krResults.length === 0) {
+    console.log(`No KR results for user ${userId} in quarter ${quarterId}`);
+    return null;
+  }
+
+  {
     // Calculate weighted average by objective using this check-in's results
     const objectiveResults: number[] = [];
 
@@ -439,7 +466,7 @@ async function calculateUserQuarterResult(
     }
 
     if (objectiveResults.length === 0) {
-      return 0;
+      return null;
     }
 
     const average = objectiveResults.reduce((sum, val) => sum + val, 0) / objectiveResults.length;
